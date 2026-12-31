@@ -161,7 +161,7 @@ function renderMixer(){const p=$('mixer');p.innerHTML='';S.tracks.forEach(tr=>{c
  btn(r,'M',()=>{tr.mute=!tr.mute;commit()},tr.mute?'on':'');btn(r,'S',()=>{tr.solo=!tr.solo;commit()},'solo'+(tr.solo?' on':''));p.appendChild(r)})}
 function renderCaps(){const cp=$('caps');cp.innerHTML='';S.caps.forEach((k,j)=>{const d=el('div',null,'cap');const tx=el('input');tx.type='text';tx.value=k.text;tx.placeholder='Caption text';tx.onchange=()=>{k.text=tx.value;commit()};d.appendChild(tx);
  num(d,'From',k.start,0.1,v=>k.start=v);num(d,'To',k.end,0.1,v=>k.end=v);num(d,'X%',k.x,1,v=>k.x=v);num(d,'Y%',k.y,1,v=>k.y=v);num(d,'Size',k.size,1,v=>k.size=v);btn(d,'✕',()=>{S.caps.splice(j,1);commit()},'danger');cp.appendChild(d)})}
-function renderAll(){renderTL();renderPanel();renderMixer();renderCaps();$('nudgeLbl').textContent=sel&&sel.k==='a'?'Nudge clip':'Nudge playhead';$('undo').disabled=!hist.length;$('redo').disabled=!fut.length}
+function renderAll(){if($('exportQuality')&&!exporting)refreshExportEstimate();renderTL();renderPanel();renderMixer();renderCaps();$('nudgeLbl').textContent=sel&&sel.k==='a'?'Nudge clip':'Nudge playhead';$('undo').disabled=!hist.length;$('redo').disabled=!fut.length}
 const status=s=>$('status').textContent=s;
 // ---------- edit actions ----------
 function splitAt(){const c=selObj();if(sel&&sel.k==='a'){const tau=t-c.at;if(tau<0.005||c.len-tau<0.005)return status('Move the playhead inside the selected clip');
@@ -176,22 +176,105 @@ function wav(buf){const ch=buf.numberOfChannels,n=buf.length,sr=buf.sampleRate,b
 function download(blob,name){window.lastExport=blob;const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;document.body.appendChild(a);a.click();a.remove()}
 function clipMsg(mix){const p=peakOf(mix);return p>=1?` ⚠ Peaks at ${lin2db(p).toFixed(1)} dBFS – it will clip; lower some volumes.`:` Peak ${lin2db(p).toFixed(1)} dBFS.`}
 async function exportWav(){if(!total())return;stop();status('Mixing audio…');const mix=await mixdown();download(wav(mix),'mix-'+Date.now()+'.wav');status('Exported WAV ('+mix.duration.toFixed(2)+' s).'+clipMsg(mix))}
+// Quality presets use decimal MB (48 MB = 48,000,000 bytes).
+const EXPORT_PRESETS={
+ low:{label:'Low',edge:480,fps:15,video:600000,audio:48000,cap:24000000},
+ mediumLow:{label:'Medium Low',edge:720,fps:24,video:1400000,audio:64000,cap:48000000},
+ medium:{label:'Medium',edge:960,fps:30,video:2500000,audio:96000,cap:0},
+ mediumHigh:{label:'Medium High',edge:1280,fps:30,video:3500000,audio:128000,cap:0},
+ high:{label:'High',edge:1280,fps:30,video:5000000,audio:128000,cap:0}
+};
+function exportPlan(p,d,w,h,scale=1){
+ if(!Number.isFinite(d)||d<=0)return null;
+ const budget=p.cap?Math.floor(p.cap*8*0.85*scale/(d+1)):p.video+p.audio;
+ const audio=p.cap?Math.min(p.audio,Math.max(16000,Math.floor(budget*0.20))):p.audio;
+ const video=Math.min(p.video,budget-audio);
+ if(video<16000)return null;
+ const fps=p.cap&&video<100000?Math.min(p.fps,12):p.cap&&video<250000?Math.min(p.fps,15):p.fps;
+ const edge=Math.max(w,h),ratio=Math.min(w,h)/edge;
+ const adaptive=p.cap?Math.max(160,Math.sqrt(video/(fps*0.055*ratio))):p.edge;
+ const k=Math.min(1,p.edge/edge,adaptive/edge);
+ const width=Math.max(2,Math.floor(w*k/2)*2),height=Math.max(2,Math.floor(h*k/2)*2);
+ return {width,height,fps,video,audio,estimated:(video+audio)*(d+1)/8/0.85};
+}
 function pickType(){for(const m of['video/mp4;codecs=avc1.42E01E,mp4a.40.2','video/mp4','video/webm;codecs=vp9,opus','video/webm;codecs=vp8,opus','video/webm'])if(window.MediaRecorder&&MediaRecorder.isTypeSupported(m))return m;return ''}
-async function exportVideo(){if(!total()||exporting)return;if(!window.MediaRecorder||!cv.captureStream)return status('Video export not supported in this browser – try Audio WAV');
- stop();audioInit();await ctx.resume();status('Mixing audio…');const mix=await mixdown();exporting=true;const type=pickType(),msg=clipMsg(mix);
- const st=new MediaStream([...cv.captureStream(30).getVideoTracks(),...recDest.stream.getAudioTracks()]);const rec=new MediaRecorder(st,{mimeType:type,videoBitsPerSecond:5e6}),chunks=[];rec.ondataavailable=e=>e.data.size&&chunks.push(e.data);
- const done=new Promise(r=>rec.onstop=r);t=0;await seek(0);rec.start(500);const iv=setInterval(()=>status(`Exporting… ${Math.round(100*t/total())}% (real time – keep this tab open & screen on)`),300);
- onEnd=()=>rec.stop();await play(mix);await done;onEnd=null;clearInterval(iv);exporting=false;const ext=type.includes('mp4')?'mp4':'webm',blob=new Blob(chunks,{type:type.split(';')[0]});
- download(blob,'edit-'+Date.now()+'.'+ext);status(`Exported ${ext.toUpperCase()} (${(blob.size/1e6).toFixed(1)} MB).`+msg)}
+function refreshExportEstimate(){
+ const p=EXPORT_PRESETS[$('exportQuality').value],d=total(),plan=exportPlan(p,d,cv.width,cv.height);
+ $('exportEstimate').textContent=!d?'Import media to estimate export size.':!plan?'Too long for this size target with the minimum encoding settings.':plan.width+' × '+plan.height+' · '+plan.fps+' FPS · estimated '+(plan.estimated/1e6).toFixed(1)+' MB'+(p.cap?' · strict under '+p.cap/1e6+' MB':' (actual size varies)');
+ $('startExport').disabled=!plan||exporting;
+}
+function installExportPanel(){
+ const s=document.createElement('section');s.id='exportSettings';s.hidden=true;
+ s.innerHTML='<h3>Video export settings</h3><div class="row"><label for="exportQuality">Quality</label><select id="exportQuality"></select><button class="btn pri" id="startExport">Export selected quality</button></div><div id="exportEstimate" class="grp" aria-live="polite"></div><p class="grp">Low targets under 24 MB; Medium Low targets under 48 MB. Size-limited exports may reduce resolution and frame rate, and retry if needed. Keep the app visible and screen awake.</p><div id="exportProgress" role="status" aria-live="polite"></div>';
+ $('stage').before(s);
+ for(const [key,p] of Object.entries(EXPORT_PRESETS)){const o=document.createElement('option');o.value=key;o.textContent=p.label+(p.cap?' (under '+p.cap/1e6+' MB)':'');$('exportQuality').appendChild(o)}
+ $('exportQuality').value='mediumLow';$('exportQuality').onchange=refreshExportEstimate;$('startExport').onclick=exportVideo;
+ $('exportBtn').onclick=()=>{if(exporting)return;s.hidden=!s.hidden;if(!s.hidden){refreshExportEstimate();s.scrollIntoView({block:'nearest'})}};
+ refreshExportEstimate();
+}
+function exportStatus(s){status(s);$('exportProgress').textContent=s}
+async function recordExport(mix,plan,attempt){
+ let rec,track,iv,timer,settle,recError=null;
+ const chunks=[];
+ try{
+  stop();cv.width=plan.width;cv.height=plan.height;t=0;await seek(0);
+  track=cv.captureStream(plan.fps).getVideoTracks()[0];if(!track)throw Error('Canvas video capture unavailable');
+  const st=new MediaStream([track,...recDest.stream.getAudioTracks()]),type=pickType();
+  rec=new MediaRecorder(st,{...(type?{mimeType:type}:{}),videoBitsPerSecond:plan.video,audioBitsPerSecond:plan.audio});
+  rec.ondataavailable=e=>{if(e.data.size)chunks.push(e.data)};
+  const done=new Promise(resolve=>{settle=resolve});
+  rec.onstop=()=>settle();rec.onerror=e=>{recError=e.error||Error('Video recorder failed');settle()};
+  onEnd=()=>{if(rec.state!=='inactive')rec.stop()};
+  rec.start(500);
+  iv=setInterval(()=>exportStatus('Exporting (attempt '+attempt+')… '+Math.min(100,Math.round(100*t/mix.duration))+'% — keep this tab open and screen on'),300);
+  timer=setTimeout(()=>{recError=Error('Export timed out; keep the app visible and try again.');settle()},Math.ceil((mix.duration+60)*1000));
+  await play(mix);await done;
+  if(recError)throw recError;
+  const mime=(rec.mimeType||type||chunks[0]?.type||'').split(';')[0];
+  if(!mime||!chunks.length)throw Error('The browser produced no video.');
+  return new Blob(chunks,{type:mime});
+ }finally{
+  clearInterval(iv);clearTimeout(timer);onEnd=null;stop();
+  if(rec&&rec.state!=='inactive'){try{rec.stop()}catch(e){}}
+  if(track)track.stop();
+ }
+}
+async function exportVideo(){
+ if(!total()||exporting)return;
+ if(!window.MediaRecorder||!cv.captureStream)return exportStatus('Video export not supported in this browser — try Audio WAV.');
+ const p=EXPORT_PRESETS[$('exportQuality').value],d=total(),w=cv.width,h=cv.height,oldT=t;
+ const locked=[document.querySelector('header'),...Array.from(document.querySelector('main').children).filter(e=>e.id!=='exportSettings'&&e.id!=='status'),$('exportQuality'),$('startExport')].map(e=>[e,e.inert]);
+ exporting=true;locked.forEach(([e])=>e.inert=true);refreshExportEstimate();
+ try{
+  stop();audioInit();await ctx.resume();exportStatus('Mixing audio…');
+  const mix=await mixdown(),msg=clipMsg(mix);
+  let scale=1;
+  for(let attempt=1;attempt<=4;attempt++){
+   const plan=exportPlan(p,d,w,h,scale);
+   if(!plan)throw Error('The size target is too small for this duration. Shorten the edit or choose a higher quality.');
+   const blob=await recordExport(mix,plan,attempt);
+   if(!p.cap||blob.size<p.cap){
+    const ext=blob.type.includes('mp4')?'mp4':'webm';
+    download(blob,'edit-'+$('exportQuality').value+'-'+Date.now()+'.'+ext);
+    exportStatus('Exported '+ext.toUpperCase()+' ('+(blob.size/1e6).toFixed(2)+' MB).'+(p.cap?' Verified under '+p.cap/1e6+' MB.':'')+msg);
+    return;
+   }
+   scale*=Math.min(0.75,p.cap/blob.size*0.8);
+   exportStatus('Measured '+(blob.size/1e6).toFixed(2)+' MB — retrying at lower bitrate.');
+  }
+  throw Error('Browser encoder could not meet the '+p.cap/1e6+' MB cap after four attempts. No oversized file was downloaded. Try a shorter edit.');
+ }catch(e){exportStatus('Export failed: '+(e.message||e))}
+ finally{exporting=false;cv.width=w;cv.height=h;locked.forEach(([e,v])=>e.inert=v);refreshExportEstimate();await seek(oldT)}
+}
 // ---------- wiring ----------
 $('file').onchange=e=>{importFiles([...e.target.files]).catch(x=>status(x.message));e.target.value=''};
 $('play').onclick=()=>playing?stop():play();$('split').onclick=splitAt;$('del').onclick=delSel;$('undo').onclick=undo;$('redo').onclick=redo;
 document.querySelectorAll('.nd').forEach(b=>b.onclick=()=>nudge(+b.dataset.d));
 $('zoom').oninput=e=>{const w=$('tlwrap'),cx=w.clientWidth/2;setZoom(z2s(+e.target.value),(w.scrollLeft+cx)/zoom,cx)};
 $('addCap').onclick=()=>{S.caps.push({text:'Caption',start:+t.toFixed(1),end:+(t+3).toFixed(1),x:50,y:85,size:7});commit()};
-$('exportBtn').onclick=exportVideo;$('wavBtn').onclick=exportWav;
+installExportPanel();$('wavBtn').onclick=exportWav;
 $('newBtn').onclick=async()=>{if(!confirm('Start a new project? (Current one is discarded.)'))return;stop();await kv('*',undefined,true);S=blank();M={};hist=[];fut=[];cur=JSON.stringify(S);sel=null;t=0;after()};
-document.addEventListener('keydown',e=>{if(/INPUT|SELECT|TEXTAREA/.test(e.target.tagName))return;const k=e.key.toLowerCase();
+document.addEventListener('keydown',e=>{if(exporting)return;if(/INPUT|SELECT|TEXTAREA/.test(e.target.tagName))return;const k=e.key.toLowerCase();
  if((e.ctrlKey||e.metaKey)&&k==='z'){e.preventDefault();e.shiftKey?redo():undo()}else if((e.ctrlKey||e.metaKey)&&k==='y'){e.preventDefault();redo()}
  else if(k===' '){e.preventDefault();playing?stop():play()}else if(k==='arrowleft'||k==='arrowright'){e.preventDefault();nudge((k==='arrowleft'?-1:1)*(e.shiftKey?0.01:1/VFPS))}
  else if(k==='s')splitAt();else if(k==='delete'||k==='backspace')delSel()});
